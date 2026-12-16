@@ -1,0 +1,6 @@
+正在加载模型和图片库……
+直接输入文字，或粘贴图片路径。输入 q 退出。
+
+你 > C:\Users\贺康博\Desktop\final-project\Python_Final_Project\demo_data\images\n24_03abf0c4-9202-55fc-abf2-2e2f3427b322.jpg
+
+你 > 

@@ -1,0 +1,478 @@
+% ============================================================
+%  深圳大学实验报告 — 期末大作业：NumPy OpenCLIP ViT-B/32 图文双向检索
+%  Compile with XeLaTeX (Overleaf: Menu -> Compiler -> XeLaTeX)
+%  Figures live in ./figs
+% ============================================================
+\documentclass[a4paper,12pt]{article}
+
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Serif CJK SC}
+
+\usepackage{geometry}
+\geometry{left=1in, right=1in, top=1in, bottom=1in}
+
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{calc}
+\usepackage{verbatim}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{amsmath}
+\usepackage{url}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\graphicspath{{figs/}}
+
+\setlength{\parskip}{2pt}
+\setlength{\emergencystretch}{2em}
+\fancyhf{}
+
+\begin{document}
+
+% ============================================================
+% 封面页
+% ============================================================
+\begin{titlepage}
+    \centering
+    \vspace*{2cm}
+    \Huge{\textbf{深 \ 圳 \ 大 \ 学 \ 实 验 \ 报 告}}\\[1.5cm]
+
+    {\Large\textbf{课程名称}\quad\underline{\makebox[8cm][c]{Python程序设计}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{项目名称}}
+\underline{\makebox[8cm][c]{NumPy OpenCLIP 图文双向检索}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{学 \quad \quad 院}}
+\underline{\makebox[8cm][c]{人工智能学院}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{专 \quad \quad 业}}
+\underline{\makebox[8cm][c]{人工智能 IEEE 荣誉班}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{指导教师}}
+\underline{\makebox[8cm][c]{舒婷}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{报 \quad 告 \quad 人}}
+\underline{\makebox[3cm][c]{贺康博}}
+\hspace{0.5cm}
+\textbf{学号}
+\underline{\makebox[3cm][c]{2025681113}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{实验时间}}
+\underline{\makebox[8cm][c]{2026.12.16}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{提交时间}}
+\underline{\makebox[8cm][c]{2026.12.16}}}\\[1.5cm]
+
+    \vfill
+    \Large{\textbf{教务处制}}
+\end{titlepage}
+
+\newpage
+\setcounter{page}{1}
+
+% ============================================================
+\section{Objectives}
+
+The goal of this final project is to run the \emph{real} fine-tuned OpenCLIP
+ViT-B/32 model with elementary NumPy only, and to turn it into a working
+bidirectional retriever. Concretely, given an arbitrary sentence the program
+must return the best-matching image (text $\rightarrow$ image), and given an
+arbitrary image it must return the best-matching caption and headline
+(image $\rightarrow$ text). No deep-learning framework may be used for the
+model mathematics: only array reshaping, broadcasting, matrix multiplication,
+indexing and basic Python loops are allowed.
+
+The released skeleton provides preprocessing, the original 49,408-token
+byte-level BPE tokenizer, weight loading, the evaluation script and the report
+template. It withholds \textbf{nine exercises containing 45 step blanks}
+(\texttt{TODO-01} to \texttt{TODO-09}) inside the three model files. My task was
+to fill every blank so that the NumPy forward pass reproduces the teacher's
+independent FP32 reference embeddings within the supplied tolerance, and then
+to analyse the accuracy, margins, speed and failure modes of the completed
+model. The deliverables are the code in a public GitHub repository
+(\url{https://github.com/ALovney/python-final-project}) with this README, and
+this report, whose body is kept within ten pages.
+
+% ============================================================
+\section{Overview}
+
+\textbf{Model.} OpenCLIP ViT-B/32 is a two-tower contrastive model with
+151,277,313 FP32 parameters (87,849,216 in the visual tower and 63,428,097 in
+the text tower). Both towers end with a 512-dimensional unit vector, so a
+dot product is a cosine similarity. The visual tower treats a $224\times224$
+image as $7\times7=49$ patches of $32\times32$ pixels (3 channels, 3072
+values per patch), adds a learned class token and learned positions, runs
+twelve pre-norm Transformer blocks (width 768, 12 heads, MLP width 3072), and
+pools the class token. The text tower embeds 77 BPE token IDs into 512
+features, runs twelve causal Transformer blocks (width 512, 8 heads, MLP
+width 2048), pools the first end-of-text token (EOT $=49407$), projects to
+512 dimensions and L2-normalises. Figure~\ref{fig:vit} is the overview figure
+supplied with the course template; Figure~\ref{fig:pipeline} maps the actual
+data shapes and shows where each exercise lives.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\linewidth]{vit_overview.png}
+\caption{Vision Transformer and Transformer encoder overview supplied with
+the course report template. In this project the encoder block is implemented
+from scratch in NumPy, including its pre-norm residual wiring.}
+\label{fig:vit}
+\end{figure}
+
+\textbf{Method.} Every exercise follows the comment next to its blank: the
+steps were filled in order, keeping the provided lines untouched and checking
+intermediate shapes after each change. The full forward pass was then
+validated against the teacher reference tokens, reference embeddings and the
+symmetric contrastive loss, followed by the ten curated retrieval cases
+(five text$\rightarrow$image and five image$\rightarrow$text). All measurements
+below were produced on the same machine and are reproducible with the scripts
+in \texttt{report/}.
+
+\textbf{Reproducibility.} Experiments ran on Windows 11 (10.0.26200) with
+Python 3.13.16, NumPy 2.5.5, Pillow 13.0.0 and matplotlib 3.11.2 (figures
+only). The model file \texttt{openclip.npz} is 613,030,292 bytes. Installation
+and the three main commands are:
+
+\begin{verbatim}
+python -m pip install -r requirements.txt
+python test.py --check
+python test.py --text "a panda relaxing in a park"
+python test.py --image "demo_data\images\n24_017ea...bbea.jpg"
+\end{verbatim}
+
+\texttt{openclip.npz} is distributed with the course package and is excluded
+from GitHub (613 MB exceeds the 100 MB file limit); all other files are in the
+repository, including the 10 demo images and the reference file.
+
+% ============================================================
+\section{Implementations}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.99\linewidth]{pipeline.png}
+\caption{End-to-end data flow of the two towers in this implementation
+(batch size $B=1$). Blue: image tower; orange: text tower; green: the shared
+similarity and loss functions. Each box lists the exercise that fills it.}
+\label{fig:pipeline}
+\end{figure}
+
+Table~\ref{tab:todos} summarises all nine exercises. The three ingredients
+that needed the most care are head reshaping, numerical stability, and weight
+orientation.
+
+\begin{table}[H]
+\centering
+\caption{The nine exercises, what each step computes, and the resulting
+array shape (batch size $B$, sequence length $L$, width $D$).}
+\label{tab:todos}
+\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.1cm}@{}}
+\toprule
+ID & Computation implemented & Output shape \\
+\midrule
+01 & \texttt{patchify}: reshape to $[B,3,7,32,7,32]$, transpose $(0,2,4,1,3,5)$, flatten row-major patch order & $[B,49,3072]$ \\
+02 & \texttt{split\_heads}: reshape $[B,L,H,64]$, transpose $(0,2,1,3)$ & $[B,H,L,64]$ \\
+03 & QKV projection $xW^\top+b$; slice $Q,K,V$; $QK^\top/\sqrt{64}$; causal mask; row-max softmax; $AV$; join heads; output projection & $[B,L,D]$ \\
+04 & Pre-norm block: $x\leftarrow x+\mathrm{attn}(\mathrm{LN}_1(x))$; $x\leftarrow x+W_2\,\mathrm{GELU}(W_1\mathrm{LN}_2(x))$ & $[B,L,D]$ \\
+05 & Patch projection $\times W_{\text{patch}}^\top$; prepend tiled CLS; add position embedding & $[B,50,768]$ \\
+06 & \texttt{ln\_pre}, 12 blocks, take CLS, \texttt{ln\_post}, $\times$\texttt{visual.proj}, L2 normalise with $10^{-12}$ clamp & $[B,512]$ \\
+07 & 12 causal blocks, \texttt{ln\_final}, gather first EOT per row, $\times$\texttt{text\_projection}, L2 normalise & $[B,512]$ \\
+08 & Cosine matrix $S=$ images $\times$ texts$^\top$ (inputs already unit length) & $[N,M]$ \\
+09 & Logits $S\cdot e^{\text{logit\_scale}}$; row-max shifted log-softmax on rows and on columns; average both directions & scalar \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Attention and causal masking.} The combined input projection produces
+$[B,L,3D]$ in one matrix multiplication, then the last axis is cut into three
+$D$-wide blocks. After splitting heads, scores are scaled by
+$1/\sqrt{64}$ because the head dimension is 64. For the text tower only,
+positions after the query position are set to $-10^9$ before the softmax,
+which is the standard causal mask. The checkpoint contains no padding-key
+mask, so padding tokens after EOT never influence the EOT representation
+once the mask is applied. Softmax subtracts each row's maximum first:
+$\mathrm{softmax}(s)_j=\exp(s_j-\max s)/\sum_k\exp(s_k-\max s)$.
+
+\begin{verbatim}
+scores = (q @ k.transpose(0, 1, 3, 2)) / math.sqrt(self.head_dim)
+if causal:
+    for query in range(x.shape[1]):
+        scores[:, :, query, query + 1:] = -1e9
+row_max = scores.max(axis=-1, keepdims=True)
+probabilities = np.exp(scores - row_max)
+probabilities = probabilities / probabilities.sum(axis=-1, keepdims=True)
+attended = (probabilities @ v).transpose(0, 2, 1, 3).reshape(B, L, self.width)
+return attended @ self.out_weight.T + self.out_bias
+\end{verbatim}
+
+\textbf{Weight orientation.} All OpenCLIP linear layers store weights as
+$[\text{out},\text{in}]$, so the code uses \texttt{x @ W.T + b}; the final
+\texttt{visual.proj} and \texttt{text\_projection} matrices are already
+$[\text{in},\text{out}]$ and are applied without transpose. Mixing the two
+conventions would either fail a shape check or silently produce wrong
+features, so the two cases are commented at every call site.
+
+\textbf{Contrastive loss.} With $B$ paired images and texts, logits are
+$L_{ij}=\exp(\text{logit\_scale})\,S_{ij}$. For the image$\rightarrow$text
+direction the correct logit for row $i$ is column $i$, and the same holds on
+$L^\top$ for text$\rightarrow$image. Each direction is a numerically stable
+cross-entropy whose shifted logits are $\tilde L_{ij}=L_{ij}-\max_k L_{ik}$,
+giving row loss $\log\sum_j e^{\tilde L_{ij}}-\tilde L_{ii}$. The returned
+value is the mean of the two directional means.
+
+\textbf{Small numerical safeguards.} Embeddings are normalised by
+$\sqrt{\sum_k x_k^2}$ with lengths below $10^{-12}$ clamped to $10^{-12}$ to
+avoid division by zero; the causal mask value $-10^9$ sits far below any
+real score so its exponential vanishes; all arrays remain \texttt{float32}
+throughout, matching the checkpoint.
+
+% ============================================================
+\section{Results}
+
+Running \texttt{python test.py --check} loads the weights, tokenises the ten
+texts, encodes all ten images and texts with the completed NumPy code, and
+compares them with the independent teacher reference. Figure~\ref{fig:term}
+shows the captured terminal output: both reference checks pass, the symmetric
+loss is finite, and all ten curated retrieval cases return the expected
+article. Single-query runs are shown at the bottom of the same figure.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{terminal.png}
+\caption{Captured console output (\texttt{report/logs/}). Top: the full
+\texttt{--check} run. Bottom: a free-text query and a query by image path
+both retrieve the panda article. Long paths are abbreviated with
+\texttt{...}; no result line was modified.}
+\label{fig:term}
+\end{figure}
+
+\textbf{Reference agreement.} Table~\ref{tab:check} lists the measured
+deviations from the teacher's FP32 reference over all ten pairs. The maximum
+absolute difference is $3.61\times10^{-7}$ for image vectors and
+$2.53\times10^{-7}$ for text vectors, far below the assertion tolerances
+(\texttt{rtol}=$5\times10^{-4}$, \texttt{atol}=$5\times10^{-5}$). Token IDs
+are bit-identical; the cosine loss is $1.2921941561216954\times10^{-5}$.
+
+\begin{table}[H]
+\centering
+\caption{Numerical agreement with the teacher reference (10 pairs, FP32).}
+\label{tab:check}
+\small
+\begin{tabularx}{\linewidth}{@{}p{5.4cm}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+Quantity & Value & Comment \\
+\midrule
+Token IDs & 770 / 770 equal & BPE preprocessing identical \\
+Image embed.\ max / mean abs.\ error & $3.61\times10^{-7}$ / $6.01\times10^{-8}$ & within tolerance \\
+Text embed.\ max / mean abs.\ error & $2.53\times10^{-7}$ / $4.22\times10^{-8}$ & within tolerance \\
+Symmetric CLIP loss & $1.29219\times10^{-5}$ & Python float, finite, $\ge 0$ \\
+\texttt{exp(logit\_scale)} & $100.0$ & raw value $4.60517025$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Retrieval quality.} Table~\ref{tab:pairs} and
+Figure~\ref{fig:sim} report the full $10\times10$ cosine matrix. All twenty
+queries are Top-1 correct: every diagonal entry (matching pair) is the
+largest value in both its row and its column. Diagonal scores lie between
+0.743 and 0.812 (mean 0.782), while the largest off-diagonal similarity is
+0.679. The smallest margin between the correct match and its runner-up is
+0.0989 for text$\rightarrow$image and 0.0962 for image$\rightarrow$text, so
+the ranking is never decided by a near tie.
+
+\begin{table}[H]
+\centering
+\caption{Per-pair cosine similarity on the matching diagonal and the margin
+to the second-best candidate for both retrieval directions.}
+\label{tab:pairs}
+\small
+\begin{tabular}{@{}crrr@{}}
+\toprule
+Pair & Diagonal cosine & T$\rightarrow$I margin & I$\rightarrow$T margin \\
+\midrule
+1 & 0.7769 & 0.1166 & 0.1009 \\
+2 & 0.7938 & 0.1868 & 0.2168 \\
+3 & 0.7799 & 0.1966 & 0.1612 \\
+4 & 0.7432 & 0.1062 & 0.1413 \\
+5 & 0.7797 & 0.2033 & 0.1559 \\
+6 & 0.7936 & 0.2085 & 0.2384 \\
+7 & 0.7899 & 0.2213 & 0.1829 \\
+8 & 0.8119 & 0.1881 & 0.2252 \\
+9 & 0.7778 & 0.0989 & 0.1539 \\
+10 & 0.7751 & 0.0991 & 0.0962 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.99\linewidth]{similarity.png}
+\caption{Left: $10\times10$ cosine similarity between image embeddings (rows,
+I1--I10) and text embeddings (columns, T1--T10); green boxes mark the
+matching pairs, all of which are row and column maxima. Right: margin
+between the top-1 and top-2 candidate for each of the 20 queries.}
+\label{fig:sim}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{examples.png}
+\caption{Qualitative bidirectional retrieval. Top row: short free-text
+queries ``a panda'' and ``ice cream'' return the correct image. Bottom row:
+the car and Michelangelo drawing images return the correct caption and
+headline. Scores are cosine similarities.}
+\label{fig:examples}
+\end{figure}
+
+\textbf{Parameters and speed.} Summing the weight arrays gives 87,849,216
+visual and 63,428,097 text parameters, i.e.\ 151,277,313 in total, matching
+the course statement. On this CPU, encoding one image takes on average
+0.557~s (range 0.425--0.783~s over ten images) and encoding one
+caption+headline text takes 0.410~s (0.347--0.535~s), so a full ten-pair
+check costs roughly ten seconds excluding model loading (about 0.6~s).
+Image encoding is slower because the visual tower has 50 tokens of width
+768 and twelve heads, while the text tower has 77 tokens of width 512 and
+eight heads; the Python-loop GELU over $50\times3072$ values per layer is
+also a noticeable share of the image time.
+
+% ============================================================
+\section{Discussion}
+
+\textbf{Where the $10^{-7}$ difference comes from.} The expectation is not
+bitwise equality with the teacher reference, because BLAS matrix
+multiplication accumulates in a different order from another build or thread
+count. With FP32 machine epsilon $\approx1.19\times10^{-7}$ and thousands of
+multiply-adds per output, a maximum absolute deviation of a few times
+$10^{-7}$ on unit-norm vectors is exactly the expected rounding level. Three
+observations support this rather than a logic error: token IDs match
+exactly; the errors are symmetric and tiny on both towers; and the loss and
+all rankings are unaffected. The reference check itself allows
+\texttt{atol}=$5\times10^{-5}$, about two orders of magnitude above the
+measured maximum, so the implementation sits comfortably inside it.
+
+\textbf{Why diagonal cosine is about 0.78, not 1.} The two encoders compress a
+whole image and a full caption plus headline into one 512-dimensional point;
+they are trained so that matched pairs are \emph{relatively} closer, not
+identical. A margin of 0.1 in cosine space is already decisive here because
+the learned temperature multiplies logits by $e^{4.60517}=100$: the gap is
+roughly $10$ logit units, so the softmax probability of the wrong class is
+about $e^{-10}\approx4.5\times10^{-5}$, consistent with the measured
+symmetric loss of $1.29\times10^{-5}$. The smallest observed margin, 0.096,
+still becomes about $9.6$ logit units, which explains why none of the twenty
+queries is close to a tie despite off-diagonal similarities as high as 0.68.
+
+\textbf{The causal mask is not optional.} Table~\ref{tab:ablation} isolates
+the effect of the text mask by running the same NumPy text tower with
+\texttt{causal=False} as a diagnostic only (the submitted code keeps the
+mask). Without the mask, the padded tokens after EOT are attended by the EOT
+query, the text embedding changes by up to 0.197 in absolute value, the mean
+diagonal similarity drops from 0.782 to 0.604, and text$\rightarrow$image
+retrieval collapses from 10/10 to 1/10 while image$\rightarrow$text drops to
+4/10. This is the largest single correctness risk in the text tower, and it
+is invisible if one only checks that shapes run.
+
+\begin{table}[H]
+\centering
+\caption{Ablation: effect of removing the causal mask in the text tower
+(diagnostic only, submitted code uses \texttt{causal=True}).}
+\label{tab:ablation}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Configuration & Text max abs.\ err. & Diagonal mean & T$\rightarrow$I correct & I$\rightarrow$T correct \\
+\midrule
+Full implementation (mask on) & $2.53\times10^{-7}$ & 0.782 & 10/10 & 10/10 \\
+Causal mask removed & 0.197 & 0.604 & 1/10 & 4/10 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Limitations.} First, the ten demo cases are curated successes chosen
+by the course from a much larger pool; 10/10 proves the pipeline and embeddings
+are right, but it is not an estimate of accuracy on 20,000 candidates. The
+full-gallery mode needs the course datasets and teacher gallery features,
+which are not in the release, so it was not measured here. Second, the text
+tower accepts 77 BPE tokens; longer captions are truncated with EOT forced at
+position 77, so a very long headline would lose its tail. Third, pure NumPy
+CPU inference is roughly an order of magnitude slower than a GPU framework;
+the scalar GELU loop and $O(L^2)$ attention could be vectorised, though any
+approximation would have to be re-checked against the same $10^{-5}$ tolerance.
+Fourth, the model produces cosine scores only; it is fine-tuned for retrieval, so
+a low score should be read as ``no good match in this small gallery'', not as a
+calibrated probability.
+
+\textbf{Honesty about the figures.} The terminal figure was rendered from the
+real console transcripts saved in \texttt{report/logs/}, with only long paths
+abbreviated; the heatmap, margin bars, pipeline diagram and retrieval examples
+are drawn by \texttt{report/make\_figures.py} directly from
+\texttt{report/metrics.json}, the measured $10\times10$ matrix and the
+original demo images. Figure~\ref{fig:vit} is the course template figure and
+is marked as such. No screenshot is a mock-up.
+
+\textbf{Contribution.} I completed all 45 steps of \texttt{TODO-01} to
+\texttt{TODO-09} in \texttt{image\_encoder.py}, \texttt{text\_encoder.py} and
+\texttt{clip.py}, wrote the measurement, ablation and plotting scripts, and
+produced this report and the README. The skeleton files (preprocessing,
+tokenizer, weight loading, \texttt{test.py}, demo data and report template)
+were supplied by the course.
+
+\newpage
+
+% ============================================================
+% 批阅与成绩评定页
+% ============================================================
+
+\begin{tikzpicture}[remember picture, overlay]
+  \draw[thick]
+    ($(current page.north west)+(2cm,-3cm)$)
+    rectangle
+    ($(current page.south east)+(-2cm,3.5cm)$);
+\end{tikzpicture}
+
+\vspace{1cm}
+
+\noindent \textbf{指导教师批阅意见：}
+\vspace{6cm}
+\hfill
+
+\vspace{1cm}
+
+\noindent \textbf{成绩评定：}
+\vspace{2cm}
+\hfill
+
+\vspace{1cm}
+
+\noindent
+\hfill
+\textbf{指导教师签字：}\quad\quad\quad\quad\quad\\[0.5cm]
+
+\hfill
+\textbf{年}\quad\quad
+\textbf{月}\quad\quad
+\textbf{日}\quad
+
+\vspace{1cm}
+
+\noindent \textbf{备注：}
+
+\begin{tikzpicture}[remember picture, overlay]
+  \node[
+    anchor=north west,
+    inner sep=0pt,
+    text width=\dimexpr\paperwidth-4cm\relax
+  ] at ($(current page.south west)+(2cm,3.1cm)$) {
+    \begin{minipage}{\dimexpr\paperwidth-4cm\relax}
+      \small
+      \noindent
+      \textbf{注：}\;1、报告内的项目或内容设置，可根据实际情况加以调整和补充。\\[0.2cm]
+      \phantom{\textbf{注：}\;}2、教师批改学生实验报告时间应在学生提交实验报告时间后 10 日内。
+    \end{minipage}
+  };
+\end{tikzpicture}
+
+\end{document}
